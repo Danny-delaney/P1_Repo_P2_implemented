@@ -38,6 +38,7 @@
     "vitest-browser-svelte": "^1.1.0"
   },
   "dependencies": {
+    "@c00286125/study-task-burndown": "github:Danny-delaney/P2_Repo#v0.3.2",
     "@google/genai": "^1.30.0",
     "p2": "github:Danny-delaney/P2_Repo#v0.1.0"
   }

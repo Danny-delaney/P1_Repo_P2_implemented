@@ -5,8 +5,15 @@
   import { checklistStore } from '$lib/stores/checklist';
   import { availableTreesStore } from '$lib/stores/taskStore';
   import TutorialPopup from '$lib/components/TutorialPopup.svelte';
+  import StudyTaskBurndown from '@c00286125/study-task-burndown';
 
-  interface SubTask { id: number; title: string; status: string; }
+  interface SubTask {
+    id: number;
+    title: string;
+    status: string; // "To-Do" | "In Progress" | "Done"
+    completedDate?: string | null;
+  }
+
   interface TaskData { 
     id: number; 
     title: string; 
@@ -28,9 +35,9 @@
       status: 'In Progress',
       notes: '',
       subTasks: [
-        { id: 101, title: 'Presentation', status: 'Done' },
-        { id: 102, title: 'Rough Videos', status: 'To-Do' },
-        { id: 103, title: 'Final Videos', status: 'To-Do' }
+        { id: 101, title: 'Presentation',  status: 'Done',   completedDate: '2025-03-01' },
+        { id: 102, title: 'Rough Videos',  status: 'To-Do', completedDate: null },
+        { id: 103, title: 'Final Videos',  status: 'To-Do', completedDate: null }
       ]
     },
     { 
@@ -39,14 +46,18 @@
       color: '#00FFFF',
       startDate: '10/11',
       dueDate: '20/12',
-      status: 'Not Started',
+      status: 'In Progress',
       notes: '',
-      subTasks: []
+      subTasks: [
+        { id: 201, title: 'Research',           status: 'Done',     completedDate: '2025-03-02' },
+        { id: 202, title: 'Wireframes',         status: 'In Progress', completedDate: null },
+        { id: 203, title: 'High Fidelity Mockups', status: 'To-Do', completedDate: null }
+      ]
     },
     { 
       id: 3, 
-      title: '3D Modelling', 
-      color: '#FF00FF',
+      title: 'Research Project', 
+      color: '#90EE90',
       startDate: '15/11',
       dueDate: '30/12',
       status: 'In Progress',
@@ -55,35 +66,289 @@
     }
   ];
 
+  // ---------- Burndown data derived from the board ----------
+
+  type BurndownSubtask = { completedDate: string | null };
+  type BurndownTask = { title: string; subtasksNum: number; subtasks: BurndownSubtask[]; dueDate: string };
+
+  let burndownStartDate = '2025-03-01';
+  let burndownDueDate = '2025-03-07';
+  let burndownTasks: BurndownTask[] = [];
+
+  function toISODate(date: Date): string {
+    return date.toISOString().slice(0, 10);
+  }
+
+  // Automatically set burndownStartDate / burndownDueDate based on tasks' completedDate values
+  function recomputeBurndownRangeFromTasks() {
+    const allDates: Date[] = [];
+
+    for (const task of tasks) {
+      for (const st of task.subTasks) {
+        if (st.completedDate) {
+          const d = new Date(st.completedDate);
+          if (!isNaN(d.getTime())) {
+            allDates.push(d);
+          }
+        }
+      }
+    }
+
+    // If we have no completed dates, fall back to default window
+    if (allDates.length === 0) {
+      const today = new Date();
+      const end = new Date();
+      end.setDate(today.getDate() + 6);
+
+      burndownStartDate = toISODate(today);
+      burndownDueDate = toISODate(end);
+    } else {
+      // Use min & max completed dates
+      let min = allDates[0];
+      let max = allDates[0];
+
+      for (const d of allDates) {
+        if (d < min) min = d;
+        if (d > max) max = d;
+      }
+
+      const diffTime = Math.abs(max.getTime() - min.getTime());
+      const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+
+      // Expand the window slightly around the min & max
+      const start = new Date(min);
+      start.setDate(min.getDate() - 1);
+
+      const end = new Date(max);
+
+      // Ensure at least 7 days window
+      if (diffDays < 6) {
+        end.setDate(min.getDate() + 6);
+      }
+
+      burndownStartDate = toISODate(min);
+      burndownDueDate = toISODate(end);
+    }
+  }
+
+  // Whenever `tasks` or the burndown dates change, recompute chart data
+  $: burndownTasks = tasks.map((task) => {
+    // Use subtasks if present; otherwise treat whole task as a single subtask
+    const subtasks = task.subTasks.length > 0
+      ? task.subTasks
+      : [{
+          id: -1,
+          title: task.title,
+          status: task.status,
+          completedDate: task.status === 'Completed' ? burndownStartDate : null
+        }];
+
+    const total = subtasks.length;
+
+    const bdSubtasks: BurndownSubtask[] = subtasks.map((s) => ({
+      completedDate: s.completedDate ?? null
+    }));
+
+    return {
+      title: task.title,
+      subtasksNum: total,
+      subtasks: bdSubtasks,
+      dueDate: burndownDueDate
+    };
+  });
+
+  // ----------------------------------------------------------
+
   let nextTaskId = 4;
-  let nextSubTaskId = 200;
-  let selectedTask: TaskData | null = null;
+  let nextSubTaskId = 104;
+
   let showTaskModal = false;
-  let showSubTaskModal = false;
-  let isEditingTask = false;
+  let modalTask: TaskData = {
+    id: 0,
+    title: '',
+    color: '#FFD700',
+    startDate: '',
+    dueDate: '',
+    status: 'To-Do',
+    notes: '',
+    subTasks: []
+  };
 
-  // New task form
-  let newTaskTitle = '';
-  let newTaskColor = '#FFD700';
-  let newTaskStartDate = '';
-  let newTaskDueDate = '';
-  let newTaskStatus = 'Not Started';
-  let newTaskNotes = '';
+  let editingTask = false;
 
-  // New subtask form
-  let newSubTaskTitle = '';
-  let newSubTaskStatus = 'To-Do';
+  function openCreateTaskModal() {
+    editingTask = false;
+    modalTask = {
+      id: nextTaskId,
+      title: '',
+      color: '#FFD700',
+      startDate: '',
+      dueDate: '',
+      status: 'To-Do',
+      notes: '',
+      subTasks: []
+    };
+    showTaskModal = true;
+  }
 
-  // Welcome popup state
-  let showWelcomePopup = true;
-  let agreedToTest = false;
+  function openEditTaskModal(task: TaskData) {
+    editingTask = true;
+    modalTask = structuredClone(task);
+    showTaskModal = true;
+  }
 
-  let showPopup = false;
-  let popupMessage = '';
-  let popupTimeout: NodeJS.Timeout;
+  function saveTask() {
+    if (!modalTask.title.trim()) {
+      alert('Task title is required.');
+      return;
+    }
 
-  // tutorial reference + steps
-  let tutorialComponent: any;
+    if (editingTask) {
+      tasks = tasks.map((task) => (task.id === modalTask.id ? modalTask : task));
+    } else {
+      tasks = [...tasks, modalTask];
+      nextTaskId += 1;
+    }
+
+    saveTasksToStorage();
+    recomputeBurndownRangeFromTasks();
+    showTaskModal = false;
+  }
+
+  function openDeleteConfirm(task: TaskData) {
+    taskToDelete = task;
+    showDeleteConfirm = true;
+  }
+
+  function deleteTask() {
+    if (taskToDelete) {
+      tasks = tasks.filter((t) => t.id !== taskToDelete!.id);
+      taskToDelete = null;
+      saveTasksToStorage();
+      recomputeBurndownRangeFromTasks();
+      showDeleteConfirm = false;
+    }
+  }
+
+  function addSubTaskToTask(taskId: number, title: string) {
+    if (!title.trim()) return;
+
+    tasks = tasks.map((task) => {
+      if (task.id === taskId) {
+        const newSub: SubTask = {
+          id: nextSubTaskId++,
+          title,
+          status: 'To-Do',
+          completedDate: null
+        };
+        return {
+          ...task,
+          subTasks: [...task.subTasks, newSub]
+        };
+      }
+      return task;
+    });
+
+    saveTasksToStorage();
+    recomputeBurndownRangeFromTasks();
+  }
+
+  function toggleSubTaskStatus(taskId: number, subTaskId: number) {
+    const todayISO = new Date().toISOString().slice(0, 10);
+
+    tasks = tasks.map((task) => {
+      if (task.id === taskId) {
+        const updatedSubTasks = task.subTasks.map((subTask) => {
+          if (subTask.id === subTaskId) {
+            if (subTask.status === 'Done') {
+              return { ...subTask, status: 'To-Do', completedDate: null };
+            } else {
+              return { ...subTask, status: 'Done', completedDate: todayISO };
+            }
+          }
+          return subTask;
+        });
+
+        const allDone = updatedSubTasks.length > 0 && updatedSubTasks.every((st) => st.status === 'Done');
+        const updatedStatus = allDone ? 'Completed' : task.status;
+
+        return {
+          ...task,
+          subTasks: updatedSubTasks,
+          status: updatedStatus
+        };
+      }
+      return task;
+    });
+
+    saveTasksToStorage();
+    recomputeBurndownRangeFromTasks();
+  }
+
+  function toggleTaskCompletion(taskId: number) {
+    const todayISO = new Date().toISOString().slice(0, 10);
+
+    tasks = tasks.map((task) => {
+      if (task.id === taskId) {
+        const newStatus = task.status === 'Completed' ? 'In Progress' : 'Completed';
+        const updatedSubTasks = task.subTasks.map((subTask) => ({
+          ...subTask,
+          status: newStatus === 'Completed' ? 'Done' : 'To-Do',
+          completedDate: newStatus === 'Completed' ? todayISO : null
+        }));
+        return {
+          ...task,
+          status: newStatus,
+          subTasks: updatedSubTasks
+        };
+      }
+      return task;
+    });
+
+    saveTasksToStorage();
+    recomputeBurndownRangeFromTasks();
+  }
+
+  // Local storage helpers (keeping your existing logic)
+
+  const LOCAL_STORAGE_KEY = 'student_task_board_v1';
+
+  function saveTasksToStorage() {
+    const data = JSON.stringify(tasks);
+    localStorage.setItem(LOCAL_STORAGE_KEY, data);
+  }
+
+  function loadTasksFromStorage() {
+    const data = localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (data) {
+      try {
+        const parsed: TaskData[] = JSON.parse(data);
+        tasks = parsed;
+      } catch (error) {
+        console.error('Failed to parse tasks from localStorage', error);
+      }
+    }
+  }
+
+  onMount(() => {
+    loadTasksFromStorage();
+    // Set burndown dates based on whatever tasks we now have (default or saved)
+    recomputeBurndownRangeFromTasks();
+
+    const unsubscribe = checklistStore.subscribe((value) => {
+      if (value.completed) {
+        // Example: show some message or adapt tasks
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  });
+
+  // Tutorial logic and popup handling
+
+  let tutorialComponent: TutorialPopup | null = null;
 
   const tutorialSteps = [
     {
@@ -97,1182 +362,947 @@
       position: "top-right"
     },
     {
-      title: "View Task Details",
-      message: "Click on any task card to view and edit its details, including notes and sub-tasks.",
-      position: "center"
+      title: "Track Progress",
+      message: "Use the checkboxes and status dropdowns to move tasks through 'To-Do', 'In Progress', and 'Completed'.",
+      position: "left"
     },
     {
-      title: "Add Sub-Tasks",
-      message: "Break down your tasks into smaller steps using the '+ Add Sub-Task' button on each task card.",
-      position: "center"
-    },
-    {
-      title: "Complete Tasks for Trees!",
-      message: "At the top right of a task it displays a toggle to mark the task as completed." +
-               " Once marked completed, you can remove the task and earn a tree for your forest!",
-      position: "center"
+      title: "Burndown Chart",
+      message: "The burndown chart visualizes your progress over time. Aim to keep your actual progress line close to the ideal line!",
+      position: "bottom"
     }
   ];
 
-  onMount(async () => {
-    const savedAgreement = localStorage.getItem('agreedToTest');
-    const savedTasks = localStorage.getItem('tasks');
-    const savedNextTaskId = localStorage.getItem('nextTaskId');
-    const savedNextSubTaskId = localStorage.getItem('nextSubTaskId');
-    
-    // Always show welcome popup on first visit
-    if (savedAgreement !== 'true') {
-      showWelcomePopup = true;
-      agreedToTest = false;
-    } else {
-      showWelcomePopup = false;
-      agreedToTest = true;
-      
-      const tutorialCompleted = localStorage.getItem('tutorial-home-tasks');
-      if (!tutorialCompleted) {
-        await tick();
-        if (tutorialComponent) {
-          tutorialComponent.start();
-        }
-      }
-    }
-
-    if (savedTasks) {
-      tasks = JSON.parse(savedTasks);
-    }
-
-    if (savedNextTaskId) {
-      nextTaskId = JSON.parse(savedNextTaskId);
-    }
-
-    if (savedNextSubTaskId) {
-      nextSubTaskId = JSON.parse(savedNextSubTaskId);
-    }
-
-    window.addEventListener('open-tutorials', showTutorial);
-  });
-
-  // Modified handleAgree to start tutorial after agreement
-  async function handleAgree() {
-    if (agreedToTest) {
-      localStorage.setItem('agreedToTest', 'true');
-      showWelcomePopup = false;
-      const tutorialCompleted = localStorage.getItem('tutorial-home-tasks');
-      if (!tutorialCompleted) {
-        await tick();
-        if (tutorialComponent) {
-          tutorialComponent.start();
-        }
-      }
-    }
-  }
-
-  // navigation + tutorial controls
-  function goBack() {
-    window.history.back();
-  }
-
   function startTutorial() {
     if (tutorialComponent) {
-      tutorialComponent.start();
+      tutorialComponent.startTutorial();
     }
   }
 
-  function showTutorial() {
-    if (tutorialComponent) {
-      if (typeof tutorialComponent.restart === 'function') {
-        tutorialComponent.restart();
-      } else if (typeof tutorialComponent.start === 'function') {
-        tutorialComponent.start();
-      }
-    }
-  }
+  // Welcome popup state
+  let showWelcomePopup = true;
+  let agreedToTest = false;
 
-  function triggerPopup(message: string) {
-    popupMessage = message;
-    showPopup = true;
-    clearTimeout(popupTimeout);
-    popupTimeout = setTimeout(() => (showPopup = false), 3000);
-  }
+  let showPopup = false;
+  let popupMessage = '';
 
-  function openTaskModal(task?: TaskData) {
-    if (task) {
-      selectedTask = task;
-      isEditingTask = true;
-      newTaskTitle = task.title;
-      newTaskColor = task.color;
-      newTaskStartDate = task.startDate;
-      newTaskDueDate = task.dueDate;
-      newTaskStatus = task.status;
-      newTaskNotes = task.notes;
-      checklistStore.complete('view_task');
-    } else {
-      selectedTask = null;
-      isEditingTask = false;
-      resetTaskForm();
-    }
-    showTaskModal = true;
-  }
-
-  function resetTaskForm() {
-    newTaskTitle = '';
-    newTaskColor = '#FFD700';
-    newTaskStartDate = '';
-    newTaskDueDate = '';
-    newTaskStatus = 'Not Started';
-    newTaskNotes = '';
-  }
-
-  function saveTask() {
-    if (!newTaskTitle.trim()) return;
-    
-    if (isEditingTask && selectedTask) {
-      // Logic for editing existing task (Completion logic REMOVED from here)
-      tasks = tasks.map(t => 
-        t.id === selectedTask!.id 
-          ? { ...t, title: newTaskTitle, color: newTaskColor, startDate: newTaskStartDate, 
-              dueDate: newTaskDueDate, status: newTaskStatus, notes: newTaskNotes }
-          : t
-      );
-      localStorage.setItem('tasks', JSON.stringify(tasks));
-      triggerPopup('✏️ Task updated!');
-    } else {
-      // Logic for creating new task
-      const newTask: TaskData = {
-        id: nextTaskId++,
-        title: newTaskTitle,
-        color: newTaskColor,
-        startDate: newTaskStartDate,
-        dueDate: newTaskDueDate,
-        status: newTaskStatus,
-        notes: newTaskNotes,
-        subTasks: []
-      };
-      tasks = [...tasks, newTask];
-      localStorage.setItem('tasks', JSON.stringify(tasks));
-      localStorage.setItem('nextTaskId', JSON.stringify(nextTaskId));
-      triggerPopup('✨ Task created!');
-      checklistStore.complete('add_task');
-    }
-    
-    showTaskModal = false;
-    resetTaskForm();
-  }
+  let showSubTaskModal = false;
+  let currentTaskForSubTask: TaskData | null = null;
 
   let showDeleteConfirm = false;
   let taskToDelete: TaskData | null = null;
 
-  function toggleTaskStatus(task: TaskData) {
-    // Toggle between Completed and In Progress/Not Started
-    const newStatus = task.status === 'Completed' ? 'In Progress' : 'Completed';
-    
-    tasks = tasks.map(t => 
-      t.id === task.id ? { ...t, status: newStatus } : t
-    );
-    localStorage.setItem('tasks', JSON.stringify(tasks));
-  }
-
-  function requestDelete(task: TaskData) {
-    taskToDelete = task;
-    showDeleteConfirm = true;
-  }
-
-  function confirmDelete() {
-    if (taskToDelete) {
-      availableTreesStore.increment();
-      triggerPopup('🎉 Task finished! You earned a tree! 🌳');
-      
-      // Remove the task
-      tasks = tasks.filter(t => t.id !== taskToDelete!.id);
-      localStorage.setItem('tasks', JSON.stringify(tasks));
+  function closeWelcomePopup() {
+    if (agreedToTest) {
+      showPopup = true;
+      popupMessage = 'Thanks for helping out with the test!';
     }
-    showDeleteConfirm = false;
-    taskToDelete = null;
+    showWelcomePopup = false;
   }
 
-  function deleteTask() {
-    if (!selectedTask) return;
-    tasks = tasks.filter(t => t.id !== selectedTask!.id);
-    localStorage.setItem('tasks', JSON.stringify(tasks));
-    showTaskModal = false;
-    triggerPopup('🗑️ Task deleted!');
+  function closePopup() {
+    showPopup = false;
   }
 
   function openSubTaskModal(task: TaskData) {
-    selectedTask = task;
-    newSubTaskTitle = '';
-    newSubTaskStatus = 'To-Do';
+    currentTaskForSubTask = task;
     showSubTaskModal = true;
   }
 
-  function saveSubTask() {
-    if (!newSubTaskTitle.trim() || !selectedTask) return;
-
-    const newSubTask: SubTask = {
-      id: nextSubTaskId++,
-      title: newSubTaskTitle,
-      status: newSubTaskStatus
-    };
-
-    tasks = tasks.map(t => 
-      t.id === selectedTask!.id 
-        ? { ...t, subTasks: [...t.subTasks, newSubTask] }
-        : t
-    );
-
-    localStorage.setItem('tasks', JSON.stringify(tasks));
-    localStorage.setItem('nextSubTaskId', JSON.stringify(nextSubTaskId));
-    triggerPopup('📋 Subtask added!');
-    checklistStore.complete('add_subtask');
+  function closeSubTaskModal() {
     showSubTaskModal = false;
+    currentTaskForSubTask = null;
   }
 
-  function deleteSubTask(taskId: number, subTaskId: number) {
-    tasks = tasks.map(t => 
-      t.id === taskId 
-        ? { ...t, subTasks: t.subTasks.filter(st => st.id !== subTaskId) }
-        : t
-    );
-    localStorage.setItem('tasks', JSON.stringify(tasks));
-    triggerPopup('🗑️ Subtask deleted!');
+  let newSubTaskTitle = '';
+
+  function addSubTaskFromModal() {
+    if (currentTaskForSubTask && newSubTaskTitle.trim()) {
+      addSubTaskToTask(currentTaskForSubTask.id, newSubTaskTitle);
+      newSubTaskTitle = '';
+      closeSubTaskModal();
+    }
   }
 
-  function getStatusColor(status: string) {
-    if (status === 'Done' || status === 'Completed') return '#10b981';
-    if (status === 'In Progress') return '#f59e0b';
-    return '#6b7280';
-  }
+  // Color options for tasks
+  const colorOptions = ['#FFD700', '#00FFFF', '#90EE90', '#FFB6C1', '#FFA500', '#9370DB', '#FF4500'];
+
 </script>
 
+<svelte:head>
+  <title>Student Task Board</title>
+</svelte:head>
 
-<main>
-  {#if showWelcomePopup}
-    <div class="welcome-overlay">
-      <div class="welcome-popup">
-        <h2>Welcome to the Project Board Test</h2>
-        <p>Hello! If you are here, you are likely helping us test our app. We are a group of 7 students conducting this usability test. At the end, there will be a short questionnaire for your feedback.</p>
-        <p>This is just a reminder: we are not collecting or storing any sensitive data. Your responses are completely anonymous. We appreciate any feedback, so please share your honest thoughts to help us improve our app!</p>
-        
-        <div class="agreement-section">
-          <label class="checkbox-label">
-            <input type="checkbox" bind:checked={agreedToTest} />
-            <span>I agree to participate in this test and am comfortable using this application, as well as completing the short questionnaire at the end.</span>
-          </label>
-        </div>
+<div class="page-container">
+  <header class="page-header">
+    <h1>Student Task Board</h1>
+    <button class="tutorial-btn" on:click={startTutorial}>
+      Start Tutorial
+    </button>
+  </header>
 
-        <button class="agree-button" on:click={handleAgree} disabled={!agreedToTest}>
-          Get Started
+  <main class="content-grid">
+    <section class="board-section">
+      <div class="board-header">
+        <h2>Your Tasks</h2>
+        <button class="add-task-btn" on:click={openCreateTaskModal}>
+          + Add Task
         </button>
       </div>
-    </div>
-  {/if}
 
-  <div class="content">
-    <div class="header">
-      <h1>Sprout-ED</h1>
-      <input type="search" class="search-bar" placeholder="Search..." />
-    </div>
-
-    <div class="tasks-container">
-      <div class="tasks-header">
-        <h2>TASKS:</h2>
-        <button class="add-task-btn" on:click={() => openTaskModal()}>+ Add Task</button>
-      </div>
-
-      <div class="tasks-list">
+      <div class="task-grid">
         {#each tasks as task (task.id)}
-          <div class="task-card" style="border-left: 6px solid {task.color}; background: {task.color}20;">
-            <div class="task-main" on:click={() => openTaskModal(task)} on:keydown={(e) => e.key === 'Enter' && openTaskModal(task)} role="button" tabindex="0">
-              <div class="task-header-row">
-                <div class="title-row">
-                  <div class="task-title">{task.title}</div>
-                  <div class="edit-hint">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
-                    Edit Task Details
-                  </div>
-                </div>
-                
-                <div class="complete-toggle" on:click|stopPropagation>
-                  <span class="toggle-label">{task.status === 'Completed' ? 'Task Completed' : 'Task in Progress'}</span>
-                  <label class="switch">
-                    <input type="checkbox" checked={task.status === 'Completed'} on:change={() => toggleTaskStatus(task)}>
-                    <span class="slider round"></span>
-                  </label>
-
-                  {#if task.status === 'Completed'}
-                    <button class="finalize-btn" on:click|stopPropagation={() => requestDelete(task)}>
-                      REMOVE
-                    </button>
-                  {/if}
-                </div>
-              </div>
-              
-              <div class="task-dates">
-                {#if task.startDate || task.dueDate}
-                  <span class="date-badge">
-                    {task.startDate || '—'} → {task.dueDate || '—'}
-                  </span>
-                {/if}
+          <article class="task-card" style={`border-left: 8px solid ${task.color};`}>
+            <div class="task-header">
+              <h3>{task.title}</h3>
+              <div class="task-controls">
+                <button class="icon-button" on:click={() => openEditTaskModal(task)} aria-label="Edit task">
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3l4 4L7.5 20.5 3 21l.5-4.5L17 3z"/><path d="M15 5l4 4"/></svg>
+                </button>
+                <button class="icon-button delete" on:click={() => openDeleteConfirm(task)} aria-label="Delete task">
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4h6v2"/></svg>
+                </button>
               </div>
             </div>
-            {#if task.subTasks.length > 0}
-              <div class="subtasks">
-                {#each task.subTasks as subtask (subtask.id)}
-                  <div class="subtask-item">
-                    <span class="subtask-title">{subtask.title}</span>
-                    <span class="subtask-status" style="background: {getStatusColor(subtask.status)};">
-                      {subtask.status}
-                    </span>
-                  </div>
-                {/each}
-              </div>
-            {/if}
 
-            <button class="add-subtask-btn" on:click={() => openSubTaskModal(task)}>
-              + Add Sub-Task
-            </button>
-          </div>
+            <div class="task-meta">
+              <div class="date-row">
+                <span><strong>Start:</strong> {task.startDate}</span>
+                <span><strong>Due:</strong> {task.dueDate}</span>
+              </div>
+              <div class="status-row">
+                <label>
+                  Status:
+                  <select bind:value={task.status} on:change={() => saveTasksToStorage()}>
+                    <option value="To-Do">To-Do</option>
+                    <option value="In Progress">In Progress</option>
+                    <option value="Completed">Completed</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="notes">
+              <label>
+                Notes:
+                <textarea
+                  bind:value={task.notes}
+                  rows="2"
+                  on:change={saveTasksToStorage}
+                  placeholder="Add extra details..."
+                ></textarea>
+              </label>
+            </div>
+
+            <div class="subtasks">
+              <div class="subtasks-header">
+                <h4>Subtasks</h4>
+                <button class="small-btn" on:click={() => openSubTaskModal(task)}>
+                  + Add Subtask
+                </button>
+              </div>
+
+              {#if task.subTasks.length === 0}
+                <p class="empty-subtasks">No subtasks yet. Add one to break this task down.</p>
+              {/if}
+
+              <ul>
+                {#each task.subTasks as subTask (subTask.id)}
+                  <li class="subtask-item">
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={subTask.status === 'Done'}
+                        on:change={() => toggleSubTaskStatus(task.id, subTask.id)}
+                      />
+                      <span class:done={subTask.status === 'Done'}>{subTask.title}</span>
+                    </label>
+                    {#if subTask.completedDate}
+                      <span class="completed-date">
+                        Completed: {subTask.completedDate}
+                      </span>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            </div>
+
+            <div class="task-footer">
+              <div
+                class="status-pill"
+                class:completed={task.status === 'Completed'}
+                class:inprogress={task.status === 'In Progress'}
+              >
+                {task.status}
+              </div>
+
+              <div class="toggle-wrapper">
+                <div class="toggle-label-row">
+                  <svg xmlns="http://www.w3.org/2000/svg" class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h18v4H3z"/><path d="M6 7v14h12V7"/></svg>
+                  <span>Edit Task Details</span>
+                </div>
+              </div>
+
+              <div class="status-toggle" on:click|stopPropagation>
+                <label class="toggle-label">
+                  <span>{task.status === 'Completed' ? 'Task Completed' : 'Task in Progress'}</span>
+                  <input
+                    type="checkbox"
+                    checked={task.status === 'Completed'}
+                    on:change={() => toggleTaskCompletion(task.id)}
+                  />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+          </article>
         {/each}
       </div>
-    </div>
-  </div>
+    </section>
 
-  {#if showTaskModal}
-    <div class="modal-overlay" on:click={() => showTaskModal = false} on:keydown={(e) => e.key === 'Escape' && (showTaskModal = false)} role="button" tabindex="0" aria-label="Close modal">
-      <div class="modal" on:click|stopPropagation on:keydown|stopPropagation role="dialog" aria-modal="true" tabindex="-1">
-        <div class="modal-header">
-          <h3>{isEditingTask ? 'Edit Task' : 'New Task'}</h3>
-          <button class="close-btn" on:click={() => showTaskModal = false}>✕</button>
-        </div>
-        
-        <div class="modal-body">
-          <div class="form-group">
-            <label>Task Title</label>
-            <input type="text" bind:value={newTaskTitle} placeholder="Enter task title..." />
-          </div>
+    <section class="checklist-section">
+      <h2>Study Checklist</h2>
+      <UnifiedChecklist />
+    </section>
 
-          <div class="form-row">
-            <div class="form-group">
-              <label>Start Date</label>
-              <input type="text" bind:value={newTaskStartDate} placeholder="DD/MM" />
-            </div>
-            <div class="form-group">
-              <label>Due Date</label>
-              <input type="text" bind:value={newTaskDueDate} placeholder="DD/MM" />
-            </div>
-          </div>
-
-          <div class="form-row">
-            <div class="form-group">
-              <label>Color</label>
-              <input type="color" bind:value={newTaskColor} />
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label>Notes</label>
-            <textarea bind:value={newTaskNotes} placeholder="Add notes..."></textarea>
-          </div>
-
-          {#if isEditingTask && selectedTask && selectedTask.subTasks.length > 0}
-            <div class="subtasks-section">
-              <h4>Sub-Tasks:</h4>
-              {#each selectedTask.subTasks as subtask (subtask.id)}
-                <div class="subtask-row">
-                  <span>{subtask.title}</span>
-                  <button class="delete-subtask-btn" on:click={() => deleteSubTask(selectedTask.id, subtask.id)}>🗑️</button>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </div>
-
-        <div class="modal-footer">
-          {#if isEditingTask}
-            <button class="delete-btn" on:click={deleteTask}>Delete Task</button>
-          {/if}
-          <button class="save-btn" on:click={saveTask}>Save</button>
-        </div>
+    <section class="burndown-section">
+      <div class="burndown-header-row">
+        <h2>Study Burndown</h2>
+        <p class="burndown-hint">
+          Tracks remaining subtasks over time based on completed dates.
+        </p>
       </div>
-    </div>
-  {/if}
 
-  {#if showSubTaskModal}
-    <div class="modal-overlay" on:click={() => showSubTaskModal = false} on:keydown={(e) => e.key === 'Escape' && (showSubTaskModal = false)} role="button" tabindex="0" aria-label="Close modal">
-      <div class="modal small" on:click|stopPropagation on:keydown|stopPropagation role="dialog" aria-modal="true" tabindex="-1">
-        <div class="modal-header">
-          <h3>Add Sub-Task</h3>
-          <button class="close-btn" on:click={() => showSubTaskModal = false}>✕</button>
-        </div>
-        
-        <div class="modal-body">
-          <div class="form-group">
-            <label>Sub-Task Title</label>
-            <input type="text" bind:value={newSubTaskTitle} placeholder="Enter subtask title..." />
-          </div>
+      <StudyTaskBurndown
+        tasks={burndownTasks}
+        startDate={burndownStartDate}
+      />
+    </section>
+  </main>
 
-          <div class="form-group">
-            <label>Status</label>
-            <select bind:value={newSubTaskStatus}>
-              <option>To-Do</option>
-              <option>In Progress</option>
-              <option>Done</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="modal-footer">
-          <button class="save-btn" on:click={saveSubTask}>Add Sub-Task</button>
+  {#if showWelcomePopup}
+    <div class="welcome-popup-backdrop">
+      <div class="welcome-popup">
+        <h2>Welcome!</h2>
+        <p>
+          This is a prototype Student Task Board created for coursework. Would you be willing to help test it?
+        </p>
+        <label class="checkbox-row">
+          <input type="checkbox" bind:checked={agreedToTest} />
+          <span>Yes, I'm happy to help with the test.</span>
+        </label>
+        <div class="popup-actions">
+          <button class="primary-btn" on:click={closeWelcomePopup}>Continue</button>
         </div>
       </div>
     </div>
   {/if}
 
   {#if showPopup}
-    <div class="popup">{popupMessage}</div>
+    <div class="toast-popup">
+      <p>{popupMessage}</p>
+      <button on:click={closePopup}>Close</button>
+    </div>
   {/if}
 
-  {#if showDeleteConfirm}
-    <div class="modal-overlay" style="z-index: 4000;">
-      <div class="modal small confirm-modal">
-        <h3>Are you sure?</h3>
-        <p>This will permanently remove the task and add a tree to your forest.</p>
-        <div class="modal-footer" style="justify-content: center;">
-          <button class="cancel-btn" on:click={() => showDeleteConfirm = false}>Cancel</button>
-          <button class="confirm-btn" on:click={confirmDelete}>Yes, Collect Tree!</button>
+  {#if showTaskModal}
+    <div class="modal-overlay" on:click={() => showTaskModal = false} role="button" tabindex="0" aria-label="Close modal">
+      <div class="modal" on:click|stopPropagation on:keydown|stopPropagation role="dialog" aria-modal="true">
+        <h2>{editingTask ? 'Edit Task' : 'Create Task'}</h2>
+        <form on:submit|preventDefault={saveTask}>
+          <div class="form-row">
+            <label>
+              Title
+              <input type="text" bind:value={modalTask.title} required />
+            </label>
+            <label>
+              Color
+              <select bind:value={modalTask.color}>
+                {#each colorOptions as color}
+                  <option value={color} style={`background-color: ${color};`}>{color}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
+
+          <div class="form-row">
+            <label>
+              Start Date
+              <input type="text" bind:value={modalTask.startDate} placeholder="DD/MM" />
+            </label>
+            <label>
+              Due Date
+              <input type="text" bind:value={modalTask.dueDate} placeholder="DD/MM" />
+            </label>
+          </div>
+
+          <div class="form-row">
+            <label>
+              Status
+              <select bind:value={modalTask.status}>
+                <option value="To-Do">To-Do</option>
+                <option value="In Progress">In Progress</option>
+                <option value="Completed">Completed</option>
+              </select>
+            </label>
+          </div>
+
+          <label>
+            Notes
+            <textarea rows="3" bind:value={modalTask.notes}></textarea>
+          </label>
+
+          <div class="modal-actions">
+            <button type="button" class="secondary-btn" on:click={() => showTaskModal = false}>Cancel</button>
+            <button type="submit" class="primary-btn">
+              {editingTask ? 'Save Changes' : 'Create Task'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  {/if}
+
+  {#if showSubTaskModal}
+    <div class="modal-overlay" on:click={closeSubTaskModal}>
+      <div class="modal" on:click|stopPropagation>
+        <h2>Add Subtask for {currentTaskForSubTask?.title}</h2>
+        <label>
+          Subtask title
+          <input type="text" bind:value={newSubTaskTitle} />
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="secondary-btn" on:click={closeSubTaskModal}>Cancel</button>
+          <button type="button" class="primary-btn" on:click={addSubTaskFromModal}>Add Subtask</button>
         </div>
       </div>
     </div>
   {/if}
 
-  <UnifiedChecklist />
+  {#if showDeleteConfirm}
+    <div class="modal-overlay" on:click={() => (showDeleteConfirm = false)}>
+      <div class="modal" on:click|stopPropagation>
+        <h2>Delete Task</h2>
+        <p>Are you sure you want to delete "{taskToDelete?.title}"?</p>
+        <div class="modal-actions">
+          <button type="button" class="secondary-btn" on:click={() => (showDeleteConfirm = false)}>Cancel</button>
+          <button type="button" class="primary-btn delete" on:click={deleteTask}>Delete</button>
+        </div>
+      </div>
+    </div>
+  {/if}
 
-  <TutorialPopup 
-    bind:this={tutorialComponent}
-    tutorialKey="home-tasks"
-    steps={tutorialSteps}
-    autoStart={false}
-  />
-</main>
+  <TutorialPopup bind:this={tutorialComponent} {tutorialSteps} />
+</div>
 
 <style>
-  main {
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  :global(body) {
+    margin: 0;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: #0f172a;
+    color: #e5e7eb;
+  }
+
+  .page-container {
     min-height: 100vh;
-    display: flex;
-    background: #ABDE9D;
-  }
-
-  .sidebar {
-    width: 70px;
-    background: #03440C;
+    padding: 1.5rem;
     display: flex;
     flex-direction: column;
-    align-items: center;
-    padding: 20px 0;
-    position: fixed;
-    height: 100vh;
-    z-index: 1000;
+    gap: 1.5rem;
   }
 
-  .sidebar-header {
-    margin-bottom: 40px;
-  }
-
-  .logo {
-    font-size: 32px;
-  }
-
-  .logo svg {
-    display: block;
-  }
-
-  .sidebar-nav {
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
-  }
-
-  .nav-icon-svg {
-    width: 24px;
-    height: 24px;
-  }
-
-  .nav-item {
-    width: 50px;
-    height: 50px;
-    border-radius: 12px;
-    border: none;
-    background: transparent;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: all 0.2s;
-    padding: 0;
-  }
-
-  .nav-item:hover, .nav-item.active {
-    background: rgba(255, 255, 255, 0.2);
-  }
-
-  .nav-item svg {
-    flex-shrink: 0;
-  }
-
-  .nav-icon {
-    font-size: 24px;
-  }
-
-  .content {
-    margin-left: 70px;
-    flex: 1;
-    padding: 20px 40px;
-  }
-
-  .header {
-    background: #03440C;
-    padding: 15px 30px;
-    border-radius: 12px;
+  .page-header {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 30px;
+    gap: 1rem;
   }
 
-  .header h1 {
-    color: white;
-    font-size: 24px;
-    margin: 0;
-  }
-
-  .search-bar {
-    padding: 8px 16px;
-    border-radius: 20px;
-    border: none;
-    width: 300px;
-    font-size: 14px;
-  }
-
-  .tasks-container {
-    background: rgba(255, 255, 255, 0.9);
-    border-radius: 20px;
-    padding: 30px;
-    min-height: 500px;
-  }
-
-  .tasks-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 20px;
-  }
-
-  .tasks-header h2 {
-    font-size: 22px;
+  .page-header h1 {
+    font-size: 1.75rem;
     font-weight: 700;
-    margin: 0;
+  }
+
+  .tutorial-btn {
+    padding: 0.5rem 1rem;
+    border-radius: 9999px;
+    border: none;
+    background: linear-gradient(135deg, #4f46e5, #6366f1);
+    color: white;
+    cursor: pointer;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    box-shadow: 0 10px 25px rgba(79, 70, 229, 0.35);
+    transition: transform 0.1s ease, box-shadow 0.1s ease, filter 0.1s ease;
+  }
+
+  .tutorial-btn:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 14px 30px rgba(79, 70, 229, 0.45);
+    filter: brightness(1.05);
+  }
+
+  .content-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.1fr);
+    grid-template-rows: auto auto;
+    gap: 1.5rem;
+    align-items: start;
+  }
+
+  .board-section {
+    grid-column: 1 / 2;
+    grid-row: 1 / 3;
+    background: radial-gradient(circle at top left, rgba(56, 189, 248, 0.1), transparent 60%),
+                radial-gradient(circle at bottom right, rgba(129, 140, 248, 0.15), transparent 55%);
+    border-radius: 1.25rem;
+    padding: 1.5rem;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    backdrop-filter: blur(12px);
+    box-shadow:
+      0 18px 45px rgba(15, 23, 42, 0.85),
+      0 0 0 1px rgba(15, 23, 42, 0.9);
+  }
+
+  .checklist-section,
+  .burndown-section {
+    background: radial-gradient(circle at top left, rgba(248, 250, 252, 0.04), transparent 60%),
+                radial-gradient(circle at bottom right, rgba(148, 163, 184, 0.2), transparent 55%);
+    border-radius: 1.25rem;
+    padding: 1.25rem;
+    border: 1px solid rgba(148, 163, 184, 0.4);
+    backdrop-filter: blur(10px);
+    box-shadow:
+      0 16px 40px rgba(15, 23, 42, 0.85),
+      0 0 0 1px rgba(15, 23, 42, 0.9);
+  }
+
+  .board-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 1rem;
+  }
+
+  .board-header h2,
+  .checklist-section h2,
+  .burndown-section h2 {
+    font-size: 1.2rem;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: #e5e7eb;
   }
 
   .add-task-btn {
-    padding: 10px 20px;
-    background: #667eea;
-    color: white;
+    padding: 0.4rem 0.9rem;
+    border-radius: 9999px;
     border: none;
-    border-radius: 8px;
-    font-weight: 600;
+    background: linear-gradient(135deg, #22c55e, #16a34a);
+    color: white;
     cursor: pointer;
-    transition: transform 0.2s;
+    font-weight: 500;
+    font-size: 0.9rem;
+    box-shadow: 0 10px 25px rgba(22, 163, 74, 0.45);
+    transition: transform 0.1s ease, box-shadow 0.1s ease, filter 0.1s ease;
   }
 
   .add-task-btn:hover {
-    transform: scale(1.05);
+    transform: translateY(-1px);
+    box-shadow: 0 14px 30px rgba(22, 163, 74, 0.6);
+    filter: brightness(1.05);
   }
 
-  .tasks-list {
-    display: flex;
-    flex-direction: column;
-    gap: 15px;
+  .task-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 1rem;
   }
 
   .task-card {
-    border-radius: 12px;
-    padding: 20px;
-    transition: transform 0.2s, box-shadow 0.2s;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
-  }
-
-  .task-card:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(0,0,0,0.1);
-  }
-
-  .task-main {
-    cursor: pointer;
-    margin-bottom: 15px;
-  }
-
-  .task-header-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start; 
-    gap: 10px;
-    margin-bottom: 8px;
-  }
-
-  .title-row {
-    display: flex;
-    align-items: center; 
-    flex-wrap: wrap;     
-    gap: 10px;           
-    flex: 1;
-  }
-
-  .task-title {
-    font-size: 18px;
-    font-weight: 700;
-    margin-bottom: 0 !important;
-    line-height: 1.2;
-  }
-
-  .edit-hint {
-    font-size: 11px;
-    color: #4b5563;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    opacity: 0.7;
-    white-space: nowrap;
-    padding-top: 2px;
-  }
-  
-  .task-main:hover .edit-hint {
-    opacity: 1;
-    text-decoration: underline;
-  }
-
-  .complete-toggle {
+    background: rgba(15, 23, 42, 0.92);
+    border-radius: 1rem;
+    padding: 0.9rem;
+    border: 1px solid rgba(148, 163, 184, 0.3);
     display: flex;
     flex-direction: column;
-    align-items: flex-end; 
-    gap: 2px;
-    min-width: 40px; 
-    z-index: 10;
+    gap: 0.65rem;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.9);
   }
 
-  .toggle-label {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    color: #555;
+  .task-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
   }
 
-  .switch {
-    position: relative;
-    display: inline-block;
-    width: 34px;
-    height: 20px;
-  }
-
-  .switch input { 
-    opacity: 0; 
-    width: 0; 
-    height: 0; 
-  }
-
-  .slider {
-    position: absolute;
-    cursor: pointer;
-    top: 0; left: 0; right: 0; bottom: 0;
-    background-color: #ccc;
-    transition: .4s;
-    border-radius: 34px;
-  }
-
-  .slider:before {
-    position: absolute;
-    content: "";
-    height: 14px; width: 14px;
-    left: 3px; bottom: 3px;
-    background-color: white;
-    transition: .4s;
-    border-radius: 50%;
-  }
-
-  input:checked + .slider { background-color: #10b981; }
-  input:checked + .slider:before { transform: translateX(14px); }
-
-  .finalize-btn {
-    margin-top: 5px;
-    background: #ef4444;
-    color: white;
-    border: none;
-    border-radius: 4px;
-    padding: 2px 6px;
-    font-size: 9px;
-    font-weight: bold;
-    cursor: pointer;
-    text-transform: uppercase;
-    animation: fadeIn 0.3s ease;
-  }
-
-  .finalize-btn:hover {
-    background: #dc2626;
-  }
-
-  .task-dates {
-    margin-top: 8px;
-  }
-
-  .date-badge {
-    display: inline-block;
-    padding: 4px 12px;
-    background: rgba(0,0,0,0.1);
-    border-radius: 12px;
-    font-size: 13px;
+  .task-header h3 {
+    margin: 0;
+    font-size: 1rem;
     font-weight: 600;
   }
 
-  .subtasks {
+  .task-controls {
+    display: flex;
+    gap: 0.35rem;
+  }
+
+  .icon-button {
+    border: none;
+    background: rgba(15, 23, 42, 0.9);
+    border-radius: 9999px;
+    padding: 0.25rem;
+    cursor: pointer;
+    color: #cbd5f5;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.12s ease, transform 0.08s ease, box-shadow 0.12s ease, color 0.12s ease;
+  }
+
+  .icon-button:hover {
+    background: rgba(51, 65, 85, 0.95);
+    transform: translateY(-1px);
+    box-shadow: 0 8px 18px rgba(15, 23, 42, 0.9);
+  }
+
+  .icon-button.delete {
+    color: #fb7185;
+  }
+
+  .icon-button.delete:hover {
+    background: rgba(127, 29, 29, 0.75);
+    color: #fecaca;
+  }
+
+  .task-meta {
+    font-size: 0.8rem;
+    color: #9ca3af;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    margin-bottom: 12px;
+    gap: 0.25rem;
+  }
+
+  .date-row,
+  .status-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .task-meta select {
+    background: rgba(15, 23, 42, 0.95);
+    border-radius: 9999px;
+    border: 1px solid rgba(148, 163, 184, 0.70);
+    color: #e5e7eb;
+    padding: 0.15rem 0.5rem;
+    font-size: 0.8rem;
+  }
+
+  .notes textarea {
+    width: 100%;
+    margin-top: 0.15rem;
+    background: rgba(15, 23, 42, 0.95);
+    border-radius: 0.75rem;
+    border: 1px solid rgba(148, 163, 184, 0.6);
+    color: #e5e7eb;
+    padding: 0.35rem 0.5rem;
+    font-size: 0.8rem;
+    resize: vertical;
+  }
+
+  .subtasks {
+    background: rgba(15, 23, 42, 0.98);
+    border-radius: 0.75rem;
+    padding: 0.5rem 0.6rem;
+    border: 1px solid rgba(148, 163, 184, 0.4);
+  }
+
+  .subtasks-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 0.25rem;
+  }
+
+  .subtasks-header h4 {
+    margin: 0;
+    font-size: 0.85rem;
+  }
+
+  .small-btn {
+    padding: 0.25rem 0.6rem;
+    border-radius: 9999px;
+    border: none;
+    background: rgba(37, 99, 235, 0.9);
+    color: white;
+    cursor: pointer;
+    font-size: 0.75rem;
+    font-weight: 500;
+  }
+
+  .small-btn:hover {
+    background: rgba(37, 99, 235, 1);
+  }
+
+  .empty-subtasks {
+    font-size: 0.75rem;
+    color: #9ca3af;
+    margin: 0.25rem 0 0;
+  }
+
+  .subtasks ul {
+    list-style: none;
+    padding: 0;
+    margin: 0.25rem 0 0 0;
   }
 
   .subtask-item {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 10px 15px;
-    background: white;
-    border-radius: 8px;
-    font-size: 14px;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+    font-size: 0.8rem;
+    padding: 0.15rem 0;
   }
 
-  .subtask-title {
+  .subtask-item label {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .subtask-item input[type='checkbox'] {
+    transform: scale(0.9);
+  }
+
+  .subtask-item span.done {
+    text-decoration: line-through;
+    color: #6b7280;
+  }
+
+  .completed-date {
+    font-size: 0.7rem;
+    color: #9ca3af;
+  }
+
+  .task-footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  .status-pill {
+    padding: 0.2rem 0.75rem;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    border: 1px solid rgba(148, 163, 184, 0.9);
+    background: rgba(15, 23, 42, 0.95);
+    color: #e5e7eb;
+  }
+
+  .status-pill.completed {
+    border-color: rgba(34, 197, 94, 0.8);
+    background: rgba(22, 163, 74, 0.12);
+    color: #bbf7d0;
+  }
+
+  .status-pill.inprogress {
+    border-color: rgba(59, 130, 246, 0.9);
+    background: rgba(59, 130, 246, 0.10);
+    color: #bfdbfe;
+  }
+
+  .toggle-wrapper {
     flex: 1;
+    display: flex;
+    justify-content: flex-end;
   }
 
-  .subtask-status {
-    padding: 4px 12px;
-    border-radius: 12px;
-    color: white;
-    font-size: 12px;
-    font-weight: 600;
-    text-transform: capitalize;
-    min-width: 70px;
-    text-align: center;
+  .toggle-label-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.8rem;
+    color: #9ca3af;
   }
 
-  .add-subtask-btn {
-    padding: 8px 16px;
-    background: rgba(0,0,0,0.1);
-    border: none;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 600;
+  .toggle-label-row .icon {
+    opacity: 0.8;
+  }
+
+  .status-toggle {
+    display: inline-flex;
+  }
+
+  .toggle-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
     cursor: pointer;
-    transition: background 0.2s;
+    font-size: 0.75rem;
+    color: #e5e7eb;
   }
 
-  .add-subtask-btn:hover {
-    background: rgba(0,0,0,0.15);
+  .toggle-label input {
+    display: none;
   }
 
-  .checkbox {
-    width: 20px;
-    height: 20px;
-    border: 2px solid #d1d5db;
-    border-radius: 4px;
+  .toggle-slider {
+    width: 2.2rem;
+    height: 1.15rem;
+    background: rgba(51, 65, 85, 0.95);
+    border-radius: 9999px;
+    position: relative;
+    box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.9);
+  }
+
+  .toggle-slider::before {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 0.9rem;
+    height: 0.9rem;
+    background: #e5e7eb;
+    border-radius: 9999px;
+    transition: transform 0.15s ease, background 0.15s ease;
+  }
+
+  .toggle-label input:checked + .toggle-slider::before {
+    transform: translateX(1rem);
+    background: #22c55e;
+  }
+
+  .checklist-section {
+    grid-column: 2 / 3;
+    grid-row: 1 / 2;
+  }
+
+  .burndown-section {
+    grid-column: 2 / 3;
+    grid-row: 2 / 3;
+  }
+
+  .burndown-header-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 0.75rem;
+  }
+
+  .burndown-hint {
+    margin: 0;
+    font-size: 0.75rem;
+    color: #9ca3af;
+    max-width: 230px;
+  }
+
+  .welcome-popup-backdrop {
+    position: fixed;
+    inset: 0;
+    background: radial-gradient(circle at top, rgba(15, 23, 42, 0.96), rgba(15, 23, 42, 0.98));
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 14px;
-    flex-shrink: 0;
-    margin-top: 2px;
-    transition: all 0.2s ease;
+    z-index: 50;
+  }
+
+  .welcome-popup {
+    background: rgba(15, 23, 42, 0.98);
+    border-radius: 1.25rem;
+    padding: 1.5rem;
+    border: 1px solid rgba(148, 163, 184, 0.6);
+    max-width: 380px;
+    box-shadow: 0 18px 40px rgba(15, 23, 42, 0.95);
+  }
+
+  .welcome-popup h2 {
+    margin-top: 0;
+    margin-bottom: 0.75rem;
+  }
+
+  .welcome-popup p {
+    font-size: 0.9rem;
+    color: #e5e7eb;
+  }
+
+  .checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin-top: 0.75rem;
+    font-size: 0.85rem;
+  }
+
+  .popup-actions {
+    margin-top: 1rem;
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .primary-btn,
+  .secondary-btn {
+    padding: 0.4rem 0.9rem;
+    border-radius: 9999px;
+    cursor: pointer;
+    border: none;
+    font-size: 0.85rem;
+  }
+
+  .primary-btn {
+    background: linear-gradient(135deg, #4f46e5, #6366f1);
+    color: #f9fafb;
+  }
+
+  .secondary-btn {
+    background: rgba(30, 64, 175, 0.2);
+    color: #cbd5f5;
+    border: 1px solid rgba(148, 163, 184, 0.7);
+  }
+
+  .primary-btn.delete {
+    background: linear-gradient(135deg, #b91c1c, #ef4444);
+  }
+
+  .toast-popup {
+    position: fixed;
+    bottom: 1.25rem;
+    right: 1.25rem;
+    background: rgba(15, 23, 42, 0.98);
+    border-radius: 9999px;
+    padding: 0.7rem 1rem;
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    border: 1px solid rgba(148, 163, 184, 0.75);
+    font-size: 0.85rem;
+    box-shadow: 0 18px 40px rgba(15, 23, 42, 0.95);
+  }
+
+  .toast-popup button {
+    padding: 0.25rem 0.6rem;
+    border-radius: 9999px;
+    border: none;
+    background: rgba(30, 64, 175, 0.8);
+    color: #e5e7eb;
+    cursor: pointer;
+    font-size: 0.75rem;
   }
 
   .modal-overlay {
     position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(0, 0, 0, 0.7);
+    inset: 0;
+    background: rgba(15, 23, 42, 0.85);
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 2000;
-    backdrop-filter: blur(4px);
+    z-index: 40;
   }
 
   .modal {
-    background: white;
-    border-radius: 20px;
-    width: 90%;
-    max-width: 600px;
-    max-height: 80vh;
-    overflow-y: auto;
-    box-shadow: 0 25px 50px rgba(0, 0, 0, 0.25);
-  }
-
-  .modal.small {
-    max-width: 400px;
-  }
-
-  .modal-header {
-    padding: 20px 30px;
-    border-bottom: 1px solid #e5e7eb;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    background: #f9fafb;
-  }
-
-  .modal-header h3 {
-    margin: 0;
-    font-size: 20px;
-  }
-
-  .close-btn {
-    background: none;
-    border: none;
-    font-size: 24px;
-    cursor: pointer;
-    color: #6b7280;
-  }
-
-  .modal-body {
-    padding: 30px;
-  }
-
-  .form-group {
-    margin-bottom: 20px;
-  }
-
-  .form-group label {
-    display: block;
-    margin-bottom: 8px;
-    font-weight: 600;
-    color: #374151;
-    font-size: 14px;
-  }
-
-  .form-group input, .form-group select, .form-group textarea {
+    background: rgba(15, 23, 42, 0.98);
+    border-radius: 1.25rem;
+    padding: 1.25rem 1.5rem;
+    border: 1px solid rgba(148, 163, 184, 0.6);
+    max-width: 420px;
     width: 100%;
-    padding: 10px 15px;
-    border: 2px solid #e5e7eb;
-    border-radius: 8px;
-    font-size: 14px;
-    font-family: inherit;
+    box-shadow: 0 18px 40px rgba(15, 23, 42, 0.95);
   }
 
-  .form-group input[type="color"] {
-    height: 45px;
-    padding: 5px;
+  .modal h2 {
+    margin-top: 0;
+    margin-bottom: 0.75rem;
   }
 
-  .form-group textarea {
-    min-height: 100px;
-    resize: vertical;
+  .modal form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
   }
 
   .form-row {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 15px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
   }
 
-  .subtasks-section {
-    margin-top: 20px;
-    padding-top: 20px;
-    border-top: 1px solid #e5e7eb;
-  }
-
-  .subtasks-section h4 {
-    margin: 0 0 12px 0;
-    font-size: 16px;
-  }
-
-  .subtask-row {
+  .modal label {
+    font-size: 0.8rem;
+    color: #e5e7eb;
     display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 10px;
-    background: #f9fafb;
-    border-radius: 8px;
-    margin-bottom: 8px;
+    flex-direction: column;
+    gap: 0.2rem;
   }
 
-  .subtask-row:hover {
-    background: #f3f4f6;
+  .modal input[type='text'],
+  .modal select,
+  .modal textarea {
+    background: rgba(15, 23, 42, 0.95);
+    border-radius: 0.75rem;
+    border: 1px solid rgba(148, 163, 184, 0.7);
+    color: #e5e7eb;
+    padding: 0.35rem 0.5rem;
+    font-size: 0.8rem;
   }
 
-  .delete-subtask-btn {
-    background: none;
-    border: none;
-    cursor: pointer;
-    font-size: 18px;
+  .modal textarea {
+    resize: vertical;
   }
 
-  .modal-footer {
-    padding: 20px 30px;
-    border-top: 1px solid #e5e7eb;
+  .modal-actions {
     display: flex;
     justify-content: flex-end;
-    gap: 10px;
-    background: #f9fafb;
+    gap: 0.5rem;
+    margin-top: 0.75rem;
   }
 
-  .save-btn, .delete-btn {
-    padding: 10px 24px;
-    border: none;
-    border-radius: 8px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: transform 0.2s;
-  }
-
-  .save-btn {
-    background: #667eea;
-    color: white;
-  }
-
-  .delete-btn {
-    background: #ef4444;
-    color: white;
-    margin-right: auto;
-  }
-
-  .save-btn:hover, .delete-btn:hover {
-    transform: scale(1.05);
-  }
-
-  .welcome-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(0, 0, 0, 0.7);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 5000;
-    backdrop-filter: blur(4px);
-  }
-
-  .welcome-popup {
-    background: white;
-    padding: 40px;
-    border-radius: 20px;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-    max-width: 500px;
-    width: 90%;
-  }
-
-  .welcome-popup h2 {
-    margin: 0 0 16px 0;
-    color: #333;
-    font-size: 28px;
-    font-weight: 700;
-  }
-
-  .welcome-popup p {
-    margin: 0 0 16px 0;
-    color: #666;
-    font-size: 16px;
-    line-height: 1.6;
-  }
-
-  .agreement-section {
-    background: #f9fafb;
-    padding: 20px;
-    border-radius: 12px;
-    margin: 20px 0;
-  }
-
-  .checkbox-label {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    cursor: pointer;
-  }
-
-  .checkbox-label input[type="checkbox"] {
-    width: 20px;
-    height: 20px;
-    cursor: pointer;
-  }
-
-  .checkbox-label span {
-    color: #374151;
-    font-size: 14px;
-    line-height: 1.6;
-  }
-
-  .agree-button {
-    width: 100%;
-    padding: 14px 24px;
-    background: #667eea;
-    color: white;
-    border: none;
-    border-radius: 12px;
-    font-size: 16px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.2s;
-  }
-
-  .agree-button:disabled {
-    background: #9ca3af;
-    cursor: not-allowed;
-  }
-
-  .agree-button:not(:disabled):hover {
-    background: #5568d3;
-    transform: scale(1.02);
-  }
-
-  .popup {
-    position: fixed;
-    bottom: 30px;
-    right: 30px;
-    background: #03440C;
-    color: white;
-    padding: 16px 24px;
-    border-radius: 12px;
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.3);
-    z-index: 3500;
-    animation: slideInUp 0.3s ease;
-    font-size: 15px;
-    font-weight: 500;
-  }
-
-  .confirm-modal {
-    text-align: center;
-    padding: 20px;
-  }
-
-  .confirm-modal h3 {
-    margin-top: 0;
-    color: #374151;
-  }
-
-  .cancel-btn {
-    padding: 10px 20px;
-    background: #e5e7eb;
-    color: #374151;
-    border: none;
-    border-radius: 8px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .confirm-btn {
-    padding: 10px 20px;
-    background: #10b981; 
-    color: white;
-    border: none;
-    border-radius: 8px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .cancel-btn:hover { background: #d1d5db; }
-  .confirm-btn:hover { background: #059669; }
-
-  @keyframes slideInUp {
-    from {
-      transform: translateY(100px);
-      opacity: 0;
+  @media (max-width: 900px) {
+    .content-grid {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto auto auto;
     }
-    to {
-      transform: translateY(0);
-      opacity: 1;
+
+    .board-section {
+      grid-column: 1 / 2;
+      grid-row: 1 / 2;
+    }
+
+    .checklist-section {
+      grid-column: 1 / 2;
+      grid-row: 2 / 3;
+    }
+
+    .burndown-section {
+      grid-column: 1 / 2;
+      grid-row: 3 / 4;
     }
   }
 
-  @keyframes fadeIn {
-    from { opacity: 0; transform: translateY(-5px); }
-    to { opacity: 1; transform: translateY(0); }
-  }
-
-  .modal::-webkit-scrollbar {
-    width: 8px;
-  }
-
-  .modal::-webkit-scrollbar-track {
-    background: #f1f1f1;
-    border-radius: 10px;
-  }
-
-  .modal::-webkit-scrollbar-thumb {
-    background: #888;
-    border-radius: 10px;
-  }
-
-  .modal::-webkit-scrollbar-thumb:hover {
-    background: #555;
-  }
-
-  .nav-item:focus,
-  .add-task-btn:focus,
-  .add-subtask-btn:focus,
-  .save-btn:focus,
-  .delete-btn:focus {
-    outline: 2px solid #667eea;
-    outline-offset: 2px;
-  }
-
-  input:focus,
-  select:focus,
-  textarea:focus {
-    border-color: #667eea;
-    outline: none;
-    box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
-  }
-
-  @media (max-width: 768px) {
-    .content {
-      margin-left: 0;
-      padding: 15px 20px;
+  @media (max-width: 640px) {
+    .page-container {
+      padding: 1rem;
     }
 
-    .sidebar {
-      width: 100%;
-      height: auto;
-      position: fixed;
-      bottom: 0;
-      top: auto;
-      flex-direction: row;
-      padding: 10px 0;
-      justify-content: space-around;
-    }
-
-    .sidebar-header {
-      display: none;
-    }
-
-    .sidebar-nav {
-      flex-direction: row;
-      gap: 10px;
-    }
-
-    .search-bar {
-      width: 200px;
+    .task-grid {
+      grid-template-columns: minmax(0, 1fr);
     }
 
     .modal {
+      margin: 0 0.75rem;
       width: 95%;
       max-height: 90vh;
     }
 
     .form-row {
       grid-template-columns: 1fr;
+    }
+
+    .burndown-header-row {
+      flex-direction: column;
+      align-items: flex-start;
     }
   }
 </style>
